@@ -1,0 +1,67 @@
+stages: [test, build, scan, deploy]
+
+variables:
+  AWS_DEFAULT_REGION: ap-south-1
+  ECR_REGISTRY: 123456789012.dkr.ecr.ap-south-1.amazonaws.com
+  IMAGE_NAME: $ECR_REGISTRY/invoicesvc:$CI_COMMIT_SHA
+  DOCKER_TLS_CERTDIR: ""
+
+test:
+  stage: test
+  image: python:3.12-slim
+  script:
+    - pip install -r app/requirements.txt pytest httpx
+    - pytest app/test_app.py
+
+build_image:
+  stage: build
+  image: docker:27.5.1
+  services:
+    - docker:dind
+  script:
+    - docker build --pull -t "$IMAGE_NAME" app/
+    - docker save "$IMAGE_NAME" -o image.tar
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 hour
+
+scan_and_push:
+  stage: scan
+  image:
+    name: aquasec/trivy:0.58.1
+    entrypoint: [""]
+  services:
+    - docker:dind
+  needs: [build_image]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: sts.amazonaws.com
+  before_script:
+    - apk add --no-cache aws-cli docker-cli
+    - docker load -i image.tar
+  script:
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "$IMAGE_NAME"
+    - export AWS_WEB_IDENTITY_TOKEN_FILE="$CI_PROJECT_DIR/web-identity-token"
+    - printf '%s' "$GITLAB_OIDC_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+    - export AWS_ROLE_ARN="arn:aws:iam::123456789012:role/gitlab-invoicesvc-deploy"
+    - aws sts get-caller-identity
+    - aws ecr get-login-password | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+    - docker push "$IMAGE_NAME"
+
+deploy:
+  stage: deploy
+  image:
+    name: amazon/aws-cli:2.22.35
+    entrypoint: [""]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: sts.amazonaws.com
+  before_script:
+    - export AWS_WEB_IDENTITY_TOKEN_FILE="$CI_PROJECT_DIR/web-identity-token"
+    - printf '%s' "$GITLAB_OIDC_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+    - export AWS_ROLE_ARN="arn:aws:iam::123456789012:role/gitlab-invoicesvc-deploy"
+  script:
+    - aws ecs update-service --cluster invoicesvc --service invoicesvc --force-new-deployment
+  when: manual
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
